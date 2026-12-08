@@ -10,6 +10,7 @@ public interface INonceReplayStore
 
 public sealed class InMemoryNonceReplayStore : INonceReplayStore
 {
+    private const int PruneThreshold = 4096;
     private readonly Dictionary<string, DateTimeOffset> _seen = new(StringComparer.Ordinal);
     private readonly Lock _gate = new();
 
@@ -25,10 +26,9 @@ public sealed class InMemoryNonceReplayStore : INonceReplayStore
 
         lock (_gate)
         {
-            if (_seen.Count > 4096)
+            if (_seen.Count > PruneThreshold)
             {
-                var expiredKeys = _seen.Where(kv => kv.Value <= now).Select(kv => kv.Key).ToList();
-                foreach (var expired in expiredKeys)
+                foreach (var expired in _seen.Where(kv => kv.Value <= now).Select(kv => kv.Key).ToList())
                 {
                     _seen.Remove(expired);
                 }
@@ -48,7 +48,9 @@ public sealed class InMemoryNonceReplayStore : INonceReplayStore
 public sealed record SignatureVerificationResult(bool IsValid, string Reason);
 
 /// <summary>
-/// Canonical HMAC-SHA256 request signer and verifier with timestamp skew and nonce replay protection.
+/// Canonical HMAC-SHA256 request signer/verifier with timestamp-skew and nonce-replay protection.
+/// The signed canonical string is: METHOD \n PATH_AND_QUERY \n UNIX_TS \n NONCE \n SHA256(BODY).
+/// The path MUST include the query string so query parameters cannot be tampered with.
 /// </summary>
 public sealed class HmacRequestSigner
 {
@@ -61,15 +63,15 @@ public sealed class HmacRequestSigner
         _allowedClockSkew = allowedClockSkew ?? TimeSpan.FromMinutes(5);
     }
 
-    public static string ComputeBodyHash(string? body)
-    {
-        var bytes = Encoding.UTF8.GetBytes(body ?? string.Empty);
-        return Convert.ToHexStringLower(SHA256.HashData(bytes));
-    }
+    public static string ComputeBodyHash(ReadOnlySpan<byte> body) =>
+        Convert.ToHexStringLower(SHA256.HashData(body));
+
+    public static string ComputeBodyHash(string? body) =>
+        ComputeBodyHash(Encoding.UTF8.GetBytes(body ?? string.Empty));
 
     public static string BuildCanonicalPayload(
         string method,
-        string path,
+        string pathAndQuery,
         long unixTimestampSeconds,
         string nonce,
         string bodyHashHex)
@@ -77,37 +79,44 @@ public sealed class HmacRequestSigner
         return string.Join(
             '\n',
             method.Trim().ToUpperInvariant(),
-            path.Trim(),
+            pathAndQuery.Trim(),
             unixTimestampSeconds.ToString(),
             nonce.Trim(),
             bodyHashHex.Trim().ToLowerInvariant());
     }
 
+    public static string SignBytes(
+        string secret,
+        string method,
+        string pathAndQuery,
+        long unixTimestampSeconds,
+        string nonce,
+        ReadOnlySpan<byte> body)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(secret);
+        var canonical = BuildCanonicalPayload(method, pathAndQuery, unixTimestampSeconds, nonce, ComputeBodyHash(body));
+
+        using var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(secret));
+        return Convert.ToHexStringLower(hmac.ComputeHash(Encoding.UTF8.GetBytes(canonical)));
+    }
+
     public static string Sign(
         string secret,
         string method,
-        string path,
+        string pathAndQuery,
         long unixTimestampSeconds,
         string nonce,
-        string? body)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(secret);
-        var bodyHash = ComputeBodyHash(body);
-        var canonical = BuildCanonicalPayload(method, path, unixTimestampSeconds, nonce, bodyHash);
+        string? body) =>
+        SignBytes(secret, method, pathAndQuery, unixTimestampSeconds, nonce, Encoding.UTF8.GetBytes(body ?? string.Empty));
 
-        using var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(secret));
-        var mac = hmac.ComputeHash(Encoding.UTF8.GetBytes(canonical));
-        return Convert.ToHexStringLower(mac);
-    }
-
-    public SignatureVerificationResult Verify(
+    public SignatureVerificationResult VerifyBytes(
         string clientId,
         string secret,
         string method,
-        string path,
+        string pathAndQuery,
         long unixTimestampSeconds,
         string nonce,
-        string? body,
+        ReadOnlySpan<byte> body,
         string providedSignatureHex,
         DateTimeOffset? now = null)
     {
@@ -120,19 +129,28 @@ public sealed class HmacRequestSigner
         }
 
         var currentTime = now ?? DateTimeOffset.UtcNow;
-        var requestTime = DateTimeOffset.FromUnixTimeSeconds(unixTimestampSeconds);
+
+        DateTimeOffset requestTime;
+        try
+        {
+            requestTime = DateTimeOffset.FromUnixTimeSeconds(unixTimestampSeconds);
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            return new SignatureVerificationResult(false, "Request timestamp is out of range.");
+        }
+
         if ((currentTime - requestTime).Duration() > _allowedClockSkew)
         {
             return new SignatureVerificationResult(false, "Request timestamp is outside allowed clock skew.");
         }
 
-        var expectedHex = Sign(secret, method, path, unixTimestampSeconds, nonce, body);
+        var expectedHex = SignBytes(secret, method, pathAndQuery, unixTimestampSeconds, nonce, body);
 
-        byte[] expectedBytes;
+        byte[] expectedBytes = Convert.FromHexString(expectedHex);
         byte[] providedBytes;
         try
         {
-            expectedBytes = Convert.FromHexString(expectedHex);
             providedBytes = Convert.FromHexString(providedSignatureHex.Trim());
         }
         catch (FormatException)
@@ -146,6 +164,7 @@ public sealed class HmacRequestSigner
             return new SignatureVerificationResult(false, "Invalid HMAC signature.");
         }
 
+        // Only consume the nonce AFTER the signature is proven valid, so attackers cannot burn a victim's nonces.
         if (!_nonceStore.TryConsumeNonce(clientId, nonce, currentTime.Add(_allowedClockSkew)))
         {
             return new SignatureVerificationResult(false, "Replay detected: nonce already consumed.");
@@ -153,4 +172,25 @@ public sealed class HmacRequestSigner
 
         return new SignatureVerificationResult(true, "Verified");
     }
+
+    public SignatureVerificationResult Verify(
+        string clientId,
+        string secret,
+        string method,
+        string pathAndQuery,
+        long unixTimestampSeconds,
+        string nonce,
+        string? body,
+        string providedSignatureHex,
+        DateTimeOffset? now = null) =>
+        VerifyBytes(
+            clientId,
+            secret,
+            method,
+            pathAndQuery,
+            unixTimestampSeconds,
+            nonce,
+            Encoding.UTF8.GetBytes(body ?? string.Empty),
+            providedSignatureHex,
+            now);
 }

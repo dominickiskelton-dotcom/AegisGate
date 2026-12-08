@@ -20,7 +20,6 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\AegisGate.Core\AegisGate.Core.csproj" />
-    <ProjectReference Include="..\..\src\AegisGate.Gateway\AegisGate.Gateway.csproj" />
   </ItemGroup>
 
 </Project>

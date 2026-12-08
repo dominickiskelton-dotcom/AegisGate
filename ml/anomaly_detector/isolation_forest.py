@@ -138,6 +138,23 @@ class IsolationForestDetector:
         return round(max(0.0, min(1.0, raw_score)), 4)
 
 
+RAW_SCORE_FLOOR = 0.45  # measured: median raw score of normal traffic is ~0.44
+RAW_SCORE_CEILING = 0.75  # measured: median raw score of brute-force / fuzzing is ~0.72
+
+
+def calibrate_risk(raw_score: float) -> float:
+    """
+    Map a raw Isolation Forest score (~0.4 normal ... ~0.77 clear outlier) onto a 0..1 risk score.
+
+    Raw Isolation Forest scores are not probabilities and concentrate in a narrow band, so the
+    gateway's policy thresholds (which assume 0 = benign, 1 = critical) need a calibrated value.
+    The floor/ceiling were chosen from measured score distributions on the synthetic evaluation
+    set (see evaluate.py) and should be re-fit against real traffic before production use.
+    """
+    scaled = (raw_score - RAW_SCORE_FLOOR) / (RAW_SCORE_CEILING - RAW_SCORE_FLOOR)
+    return round(max(0.0, min(1.0, scaled)), 4)
+
+
 def generate_baseline_training_data(count: int = 400, seed: int = 42) -> list[list[float]]:
     """Generates synthetic normal baseline API traffic for model initialization."""
     rng = random.Random(seed)

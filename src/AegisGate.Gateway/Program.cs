@@ -1,210 +1,150 @@
+using System.Security.Cryptography;
 using System.Text;
 using AegisGate.Core.Audit;
 using AegisGate.Core.ML;
 using AegisGate.Core.Policies;
 using AegisGate.Core.RateLimiting;
 using AegisGate.Core.Security;
+using AegisGate.Gateway.Configuration;
+using AegisGate.Gateway.Middleware;
+using AegisGate.Gateway.Services;
+using Microsoft.Extensions.Options;
 
 var builder = WebApplication.CreateBuilder(args);
+
+builder.Services
+    .AddOptions<AegisOptions>()
+    .Bind(builder.Configuration.GetSection(AegisOptions.SectionName));
+
 
 builder.Services.AddSingleton<INonceReplayStore, InMemoryNonceReplayStore>();
 builder.Services.AddSingleton<HmacRequestSigner>();
 builder.Services.AddSingleton<ISlidingWindowRateLimiter, SlidingWindowRateLimiter>();
-builder.Services.AddSingleton<TamperEvidentAuditLog>();
 builder.Services.AddSingleton<ZeroTrustPolicyEngine>();
-builder.Services.AddSingleton<IBehavioralRiskScorer, StatisticalBehavioralRiskScorer>();
+builder.Services.AddSingleton<ClientBehaviorTracker>();
+builder.Services.AddSingleton(sp => new TamperEvidentAuditLog(sp.GetRequiredService<IOptions<AegisOptions>>().Value.AuditLogPath));
 
-builder.Services.AddCors(options =>
+builder.Services.AddHttpClient("ml").ConfigureHttpClient((sp, client) =>
 {
-    options.AddPolicy("Dashboard", policy =>
-        policy.AllowAnyOrigin().AllowAnyHeader().AllowAnyMethod());
+    var options = sp.GetRequiredService<IOptions<AegisOptions>>().Value;
+    if (!string.IsNullOrWhiteSpace(options.MlServiceUrl))
+    {
+        client.BaseAddress = new Uri(options.MlServiceUrl);
+    }
+
+    client.Timeout = TimeSpan.FromMilliseconds(400);
+});
+
+builder.Services.AddHttpClient("upstream").ConfigureHttpClient((sp, client) =>
+{
+    var options = sp.GetRequiredService<IOptions<AegisOptions>>().Value;
+    if (!string.IsNullOrWhiteSpace(options.UpstreamBaseUrl))
+    {
+        client.BaseAddress = new Uri(options.UpstreamBaseUrl);
+    }
+
+    client.Timeout = TimeSpan.FromSeconds(15);
+});
+
+builder.Services.AddSingleton<IBehavioralRiskScorer>(sp =>
+{
+    var scorers = new List<IBehavioralRiskScorer> { new StatisticalBehavioralRiskScorer() };
+    if (!string.IsNullOrWhiteSpace(sp.GetRequiredService<IOptions<AegisOptions>>().Value.MlServiceUrl))
+    {
+        scorers.Add(new RemoteIsolationForestScorer(sp.GetRequiredService<IHttpClientFactory>().CreateClient("ml")));
+    }
+
+    return new EnsembleRiskScorer(scorers);
 });
 
 var app = builder.Build();
-app.UseCors("Dashboard");
 
-// Pre-registered demo clients (in production, loaded from KMS / Vault)
-var clientRegistry = new Dictionary<string, (string Secret, string[] Scopes)>(StringComparer.Ordinal)
+var startupOptions = app.Services.GetRequiredService<IOptions<AegisOptions>>().Value;
+if (!app.Environment.IsDevelopment())
 {
-    ["svc-billing"] = ("aegis_billing_secret_key_9f2a4c", ["api:access", "records:read"]),
-    ["svc-soc-admin"] = ("aegis_soc_admin_secret_7b1d8e", ["api:access", "records:read", "admin:write", "security:audit"]),
-    ["svc-readonly"] = ("aegis_readonly_secret_3e5a1b", ["api:access"])
-};
-
-// Seed initial audit telemetry so dashboard & verification work immediately on startup
-var auditLog = app.Services.GetRequiredService<TamperEvidentAuditLog>();
-if (auditLog.GetRecent(1).Count == 0)
+    startupOptions.ValidateForProduction();
+}
+else if (startupOptions.Clients.Count == 0)
 {
-    auditLog.Append("svc-billing", "GET", "/api/protected/records", "Allow", 0.08, "Verified HMAC + baseline traffic");
-    auditLog.Append("svc-soc-admin", "GET", "/api/protected/admin/status", "Allow", 0.12, "Verified HMAC + privileged scope");
-    auditLog.Append("unknown-actor", "POST", "/api/protected/admin/export", "Block", 0.91, "Missing HMAC signature & high anomaly score");
+    app.Logger.LogWarning(
+        "No AegisGate clients configured. Run '. ./scripts/dev-env.ps1' to generate random development credentials.");
 }
 
-// Zero-Trust Enforcement Middleware for /api/protected/*
-app.Use(async (context, next) =>
-{
-    var path = context.Request.Path.Value ?? "/";
-    if (!path.StartsWith("/api/protected", StringComparison.OrdinalIgnoreCase))
-    {
-        await next();
-        return;
-    }
+app.UseMiddleware<ZeroTrustMiddleware>();
 
-    var signer = context.RequestServices.GetRequiredService<HmacRequestSigner>();
-    var rateLimiter = context.RequestServices.GetRequiredService<ISlidingWindowRateLimiter>();
-    var policyEngine = context.RequestServices.GetRequiredService<ZeroTrustPolicyEngine>();
-    var riskScorer = context.RequestServices.GetRequiredService<IBehavioralRiskScorer>();
-
-    var clientId = context.Request.Headers["X-Aegis-Client-Id"].FirstOrDefault() ?? "anonymous";
-    var timestampRaw = context.Request.Headers["X-Aegis-Timestamp"].FirstOrDefault();
-    var nonce = context.Request.Headers["X-Aegis-Nonce"].FirstOrDefault() ?? string.Empty;
-    var signature = context.Request.Headers["X-Aegis-Signature"].FirstOrDefault() ?? string.Empty;
-
-    context.Request.EnableBuffering();
-    using var reader = new StreamReader(context.Request.Body, Encoding.UTF8, leaveOpen: true);
-    var bodyText = await reader.ReadToEndAsync();
-    context.Request.Body.Position = 0;
-
-    if (!clientRegistry.TryGetValue(clientId, out var clientInfo))
-    {
-        auditLog.Append(clientId, context.Request.Method, path, "Block", 0.85, "Unknown client identity");
-        context.Response.StatusCode = StatusCodes.Status401Unauthorized;
-        await context.Response.WriteAsJsonAsync(new { error = "Unknown client identity." });
-        return;
-    }
-
-    if (!long.TryParse(timestampRaw, out var unixTs))
-    {
-        auditLog.Append(clientId, context.Request.Method, path, "Block", 0.72, "Missing or invalid X-Aegis-Timestamp");
-        context.Response.StatusCode = StatusCodes.Status401Unauthorized;
-        await context.Response.WriteAsJsonAsync(new { error = "Missing or invalid X-Aegis-Timestamp header." });
-        return;
-    }
-
-    var sigResult = signer.Verify(
-        clientId,
-        clientInfo.Secret,
-        context.Request.Method,
-        path,
-        unixTs,
-        nonce,
-        bodyText,
-        signature);
-
-    if (!sigResult.IsValid)
-    {
-        auditLog.Append(clientId, context.Request.Method, path, "Block", 0.88, sigResult.Reason);
-        context.Response.StatusCode = StatusCodes.Status401Unauthorized;
-        await context.Response.WriteAsJsonAsync(new { error = sigResult.Reason });
-        return;
-    }
-
-    var routePolicy = policyEngine.MatchPolicy(path);
-    var rateDecision = rateLimiter.Evaluate($"{clientId}:{routePolicy.RoutePrefix}", routePolicy.MaxRequestsPerMinute, TimeSpan.FromMinutes(1));
-    context.Response.Headers["X-RateLimit-Limit"] = rateDecision.Limit.ToString();
-    context.Response.Headers["X-RateLimit-Remaining"] = rateDecision.Remaining.ToString();
-
-    if (!rateDecision.Allowed)
-    {
-        context.Response.Headers["Retry-After"] = rateDecision.RetryAfterSeconds.ToString();
-        auditLog.Append(clientId, context.Request.Method, path, "Block", 0.78, "Sliding-window rate limit exceeded");
-        context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
-        await context.Response.WriteAsJsonAsync(new { error = "Rate limit exceeded.", retryAfterSeconds = rateDecision.RetryAfterSeconds });
-        return;
-    }
-
-    var features = new RequestTelemetryFeatures(
-        clientId,
-        context.Request.Method,
-        path,
-        RequestsLastMinute: routePolicy.MaxRequestsPerMinute - rateDecision.Remaining,
-        FailedAuthRate: 0.0,
-        PayloadBytes: Encoding.UTF8.GetByteCount(bodyText),
-        PathEntropy: StatisticalBehavioralRiskScorer.ComputeShannonEntropy(path),
-        IsNewIp: false,
-        HourOfDayUtc: DateTimeOffset.UtcNow.Hour);
-
-    var risk = await riskScorer.ScoreAsync(features, context.RequestAborted);
-    var evaluation = policyEngine.Evaluate(path, clientInfo.Scopes, risk.AnomalyScore);
-
-    auditLog.Append(clientId, context.Request.Method, path, evaluation.Action.ToString(), risk.AnomalyScore, evaluation.Reason);
-
-    if (evaluation.Action == PolicyAction.Block)
-    {
-        context.Response.StatusCode = StatusCodes.Status403Forbidden;
-        await context.Response.WriteAsJsonAsync(new { error = evaluation.Reason, anomalyScore = risk.AnomalyScore });
-        return;
-    }
-
-    if (evaluation.Action == PolicyAction.Challenge)
-    {
-        context.Response.StatusCode = StatusCodes.Status403Forbidden;
-        await context.Response.WriteAsJsonAsync(new { challengeRequired = true, reason = evaluation.Reason, anomalyScore = risk.AnomalyScore });
-        return;
-    }
-
-    await next();
-});
-
-app.MapGet("/health", () => Results.Ok(new
+app.MapGet("/health", (IOptions<AegisOptions> options) => Results.Ok(new
 {
     service = "AegisGate.Gateway",
     status = "Healthy",
+    mlScoringConfigured = !string.IsNullOrWhiteSpace(options.Value.MlServiceUrl),
+    upstreamConfigured = !string.IsNullOrWhiteSpace(options.Value.UpstreamBaseUrl),
     timestamp = DateTimeOffset.UtcNow
 }));
 
+// Built-in demo handlers, reached only when no upstream is configured and every zero-trust check passed.
 app.MapGet("/api/protected/records", () => Results.Ok(new
 {
-    message = "Zero-Trust HMAC + RBAC + ML Risk checks passed.",
+    message = "HMAC + RBAC + ML risk checks passed.",
     records = new[]
     {
-        new { id = "REC-101", classification = "PHI-Masked", status = "Verified" },
+        new { id = "REC-101", classification = "Masked", status = "Verified" },
         new { id = "REC-102", classification = "Audit-Ready", status = "Verified" }
     }
 }));
 
 app.MapGet("/api/protected/admin/status", () => Results.Ok(new
 {
-    message = "Privileged SOC control plane access granted.",
+    message = "Privileged control-plane access granted.",
     enforcementMode = "ZeroTrust-Strict"
 }));
 
-app.MapGet("/api/telemetry/events", (TamperEvidentAuditLog log, int? limit) =>
+// Dashboard / operator APIs: require the admin API key (constant-time comparison).
+var operatorApi = app.MapGroup("/api").AddEndpointFilter(async (invocation, next) =>
 {
-    var events = log.GetRecent(limit ?? 50);
-    return Results.Ok(events);
+    var expected = invocation.HttpContext.RequestServices.GetRequiredService<IOptions<AegisOptions>>().Value.DashboardApiKey;
+    var provided = invocation.HttpContext.Request.Headers["X-Aegis-Admin-Key"].FirstOrDefault() ?? string.Empty;
+
+    var expectedBytes = Encoding.UTF8.GetBytes(expected);
+    var providedBytes = Encoding.UTF8.GetBytes(provided);
+    var authorized = expected.Length > 0 &&
+                     expectedBytes.Length == providedBytes.Length &&
+                     CryptographicOperations.FixedTimeEquals(expectedBytes, providedBytes);
+
+    return authorized ? await next(invocation) : Results.Unauthorized();
 });
 
-app.MapGet("/api/telemetry/summary", (TamperEvidentAuditLog log) =>
+operatorApi.MapGet("/telemetry/events", (TamperEvidentAuditLog log, int? limit) => Results.Ok(log.GetRecent(limit ?? 50)));
+
+operatorApi.MapGet("/telemetry/summary", (TamperEvidentAuditLog log) =>
 {
     var events = log.GetRecent(500);
-    var blocked = events.Count(e => e.Decision.Equals("Block", StringComparison.OrdinalIgnoreCase));
-    var challenged = events.Count(e => e.Decision.Equals("Challenge", StringComparison.OrdinalIgnoreCase));
-    var allowed = events.Count(e => e.Decision.Equals("Allow", StringComparison.OrdinalIgnoreCase));
-    var avgScore = events.Count == 0 ? 0.0 : Math.Round(events.Average(e => e.AnomalyScore), 4);
-    var verification = log.VerifyChain();
-
     return Results.Ok(new
     {
         totalEvents = events.Count,
-        allowedCount = allowed,
-        challengedCount = challenged,
-        blockedCount = blocked,
-        averageAnomalyScore = avgScore,
-        auditChainIntact = verification.IsIntact
+        allowedCount = events.Count(e => e.Decision == "Allow"),
+        challengedCount = events.Count(e => e.Decision == "Challenge"),
+        blockedCount = events.Count(e => e.Decision == "Block"),
+        averageAnomalyScore = events.Count == 0 ? 0.0 : Math.Round(events.Average(e => e.AnomalyScore), 4),
+        auditChainIntact = log.VerifyChain().IsIntact
     });
 });
 
-app.MapGet("/api/audit/verify", (TamperEvidentAuditLog log) => Results.Ok(log.VerifyChain()));
+operatorApi.MapGet("/audit/verify", (TamperEvidentAuditLog log) => Results.Ok(log.VerifyChain()));
 
-app.MapGet("/api/policies", (ZeroTrustPolicyEngine engine) => Results.Ok(ZeroTrustPolicyEngine.DefaultPolicies()));
+operatorApi.MapGet("/policies", () => Results.Ok(ZeroTrustPolicyEngine.DefaultPolicies()));
 
-app.MapPost("/api/simulate", async (
+operatorApi.MapPost("/simulate", async (
     SimulationRequest request,
+    IOptions<AegisOptions> options,
     IBehavioralRiskScorer riskScorer,
     ZeroTrustPolicyEngine policyEngine,
     TamperEvidentAuditLog log) =>
 {
+    if (!options.Value.EnableSimulation)
+    {
+        return Results.NotFound();
+    }
+
     var features = new RequestTelemetryFeatures(
         request.ClientId,
         request.Method,
@@ -217,22 +157,16 @@ app.MapPost("/api/simulate", async (
         request.HourOfDayUtc);
 
     var risk = await riskScorer.ScoreAsync(features);
-    var scopes = request.Scopes ?? ["api:access"];
-    var decision = policyEngine.Evaluate(request.Path, scopes, risk.AnomalyScore);
-    var auditEntry = log.Append(
+    var decision = policyEngine.Evaluate(request.Path, request.Scopes ?? ["api:access"], risk.AnomalyScore);
+    var entry = log.Append(
         request.ClientId,
         request.Method,
         request.Path,
         decision.Action.ToString(),
         risk.AnomalyScore,
-        $"[Simulation] {decision.Reason}");
+        $"[Simulation] {decision.Reason} [model: {risk.ModelSource}]");
 
-    return Results.Ok(new
-    {
-        risk,
-        decision,
-        auditEntry
-    });
+    return Results.Ok(new { risk, decision, auditEntry = entry });
 });
 
 app.Run();

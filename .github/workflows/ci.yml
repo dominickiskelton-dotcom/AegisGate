@@ -7,7 +7,8 @@ on:
     branches: [ main ]
 
 jobs:
-  dotnet-build-and-test:
+  dotnet-unit-tests:
+    name: .NET unit tests (Core)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -16,20 +17,37 @@ jobs:
           dotnet-version: '10.0.x'
       - run: dotnet restore
       - run: dotnet build --no-restore --configuration Release
-      - run: dotnet test --no-build --configuration Release --verbosity normal
+      - run: dotnet test tests/AegisGate.Tests --no-build --configuration Release --verbosity normal
 
-  ml-anomaly-tests:
+  dotnet-integration-tests:
+    name: .NET integration tests (Gateway pipeline)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - run: dotnet restore
+      - run: dotnet build --no-restore --configuration Release
+      - run: dotnet test tests/AegisGate.Gateway.Tests --no-build --configuration Release --verbosity normal
+
+  ml-tests:
+    name: ML tests + held-out evaluation
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Run Isolation Forest unit & F1 benchmark tests
+      - name: Unit tests and held-out evaluation assertions
         working-directory: ml/anomaly_detector
         run: python -m unittest -v test_anomaly_detector.py
+      - name: Print evaluation table
+        working-directory: ml/anomaly_detector
+        run: python evaluate.py
 
-  web-dashboard-build:
+  web-build:
+    name: Dashboard type-check and build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -38,3 +56,51 @@ jobs:
           node-version: '24'
       - working-directory: web
         run: npm ci && npm run build
+
+  end-to-end-smoke:
+    name: End-to-end smoke (real gateway + real ML service)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: dotnet build src/AegisGate.Gateway --configuration Release
+      - name: Start ML service and gateway with random credentials
+        run: |
+          gen() { head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
+          BILLING=$(gen); ADMIN=$(gen); READONLY=$(gen); DASH=$(gen)
+          {
+            echo "AEGIS_SECRET_SVC_BILLING=$BILLING"
+            echo "AEGIS_SECRET_SVC_READONLY=$READONLY"
+            echo "AEGIS_DASHBOARD_KEY=$DASH"
+          } >> "$GITHUB_ENV"
+
+          (cd ml/anomaly_detector && nohup python server.py > ../../ml.log 2>&1 &)
+
+          export ASPNETCORE_ENVIRONMENT=Development
+          export AegisGate__DashboardApiKey=$DASH
+          export AegisGate__AuditLogPath="$RUNNER_TEMP/audit.jsonl"
+          export AegisGate__Clients__0__ClientId=svc-billing
+          export AegisGate__Clients__0__Secret=$BILLING
+          export AegisGate__Clients__0__Scopes__0=api:access
+          export AegisGate__Clients__0__Scopes__1=records:read
+          export AegisGate__Clients__1__ClientId=svc-soc-admin
+          export AegisGate__Clients__1__Secret=$ADMIN
+          export AegisGate__Clients__1__Scopes__0=api:access
+          export AegisGate__Clients__1__Scopes__1=admin:write
+          export AegisGate__Clients__1__Scopes__2=security:audit
+          export AegisGate__Clients__2__ClientId=svc-readonly
+          export AegisGate__Clients__2__Secret=$READONLY
+          export AegisGate__Clients__2__Scopes__0=api:access
+          nohup dotnet src/AegisGate.Gateway/bin/Release/net10.0/AegisGate.Gateway.dll --urls http://localhost:5080 > gateway.log 2>&1 &
+      - name: Run smoke test
+        run: python scripts/smoke_test.py
+      - name: Show logs on failure
+        if: failure()
+        run: |
+          echo "--- gateway.log ---"; cat gateway.log || true
+          echo "--- ml.log ---"; cat ml.log || true

@@ -1,6 +1,12 @@
-# AegisGate — Zero-Trust API Gateway & ML Anomaly Detection Platform
+# AegisGate
 
-**AegisGate** is a security-first API gateway, machine-learning behavioral anomaly engine, and SOC telemetry dashboard built to enforce **Zero-Trust request verification**, **sliding-window rate limiting**, **RBAC scope policies**, **ML threat scoring**, and **tamper-evident SHA-256 hash-chained audit logging**.
+A Zero-Trust API gateway for service-to-service traffic, written in .NET 10, with a behavioral anomaly detector (Isolation Forest, implemented from scratch in Python) and a React operations dashboard.
+
+Every request to `/api/protected/*` must pass, in order: **brute-force lockout → HMAC-SHA256 signature (with replay protection) → sliding-window rate limit → behavioral risk scoring → RBAC + risk-threshold policy → tamper-evident audit logging → upstream forwarding.**
+
+[![CI](https://github.com/dominickiskelton-dotcom/AegisGate/actions/workflows/ci.yml/badge.svg)](https://github.com/dominickiskelton-dotcom/AegisGate/actions/workflows/ci.yml)
+
+> **Honesty note:** this is a portfolio project that demonstrates security engineering patterns. It is not a drop-in replacement for a production gateway (see [Limitations](#known-limitations)). All ML evaluation data is synthetic and says so wherever it is reported.
 
 ---
 
@@ -8,68 +14,109 @@
 
 ```mermaid
 flowchart LR
-    Client[API Client] -->|HMAC-SHA256 + Timestamp + Nonce| GW[AegisGate.Gateway .NET 10]
-    GW -->|1. Constant-Time HMAC & Replay Check| Core[AegisGate.Core]
-    GW -->|2. Sliding-Window Rate Limiter| Core
-    GW -->|3. Behavioral Feature Scoring| ML[Isolation Forest ML Engine]
-    GW -->|4. RBAC + Risk Threshold Policy| Core
-    GW -->|5. Append Hash-Chained Event| Audit[(Tamper-Evident Audit Log)]
-    UI[React + TypeScript SOC Dashboard] -->|Live Telemetry & Attack Simulation| GW
+    Client[Signed API client] -->|"HMAC + timestamp + nonce"| MW
+
+    subgraph GW["AegisGate.Gateway (.NET 10)"]
+        MW[ZeroTrustMiddleware]
+        MW --> Lock[1. Source lockout]
+        Lock --> Auth[2. HMAC verify + replay check]
+        Auth --> RL[3. Sliding-window rate limit]
+        RL --> Risk[4. Ensemble risk scorer]
+        Risk --> Pol[5. RBAC + risk policy]
+        Pol --> Audit[(6. Hash-chained audit log)]
+        Pol -->|Allow| Fwd[7. Forward upstream]
+    end
+
+    Risk --> Rules[Rule-based scorer - always available]
+    Risk -.->|"HTTP, 400 ms timeout, optional"| ML[Isolation Forest service - Python]
+    Fwd --> Upstream[(Upstream API)]
+    UI[React dashboard] -->|"operator API key, injected by the dev proxy"| GW
 ```
 
----
+The ensemble **averages every scorer that responds**. If the ML service is down or slow, the gateway keeps working on the rule-based scorer and marks the audit entry `(degraded: a scorer was unavailable)`. That behavior is covered by an integration test.
 
-## Key Engineering & Security Decisions
+## Security decisions worth reading
 
-1. **Replay-Resistant HMAC-SHA256 Request Signing (`HmacRequestSigner`)**
-   - Signs a canonical payload (`METHOD\nPATH\nTIMESTAMP\nNONCE\nBODY_SHA256`) and verifies signatures using `CryptographicOperations.FixedTimeEquals` to prevent timing side-channel attacks.
-   - Enforces bounded clock skew (`±5 min`) and single-use nonce consumption (`INonceReplayStore`) to block replay attacks.
+| Decision | Why |
+|---|---|
+| Signature covers `METHOD, PATH+QUERY, timestamp, nonce, SHA-256(body)` | A signature over only the path lets an attacker change query parameters. The query string is signed, and a test proves tampering is rejected. |
+| Constant-time signature comparison (`CryptographicOperations.FixedTimeEquals`) | Avoids a timing side channel on the MAC. |
+| Nonce consumed **only after** the signature verifies | Otherwise an attacker could burn a victim's upcoming nonces with forged requests. Covered by a unit test. |
+| All auth failures return the same generic `401` | Prevents client-id enumeration. The precise reason goes only to the audit log. |
+| Lockout keyed by **source address**, not claimed client id | Credential stuffing rotates client ids; the source is the stable signal. |
+| Bounded request bodies and bounded in-memory state | The gateway reads the body to verify its hash, so it enforces a size cap. Rate limiter, nonce store and tracker all prune expired keys. |
+| No secrets in the repo | Clients and keys come from configuration/environment. Outside Development the app **refuses to start** with short or missing secrets. `scripts/dev-env.ps1` generates random per-session credentials. |
+| Operator API behind an admin key | Telemetry, audit-verification and simulation endpoints are not public. Simulation is off by default and rejected outside Development. |
+| Client ids sanitized before logging | They come from an untrusted header; control characters are stripped and length is capped. |
 
-2. **Sliding-Window Log Rate Limiter (`SlidingWindowRateLimiter`)**
-   - Eliminates fixed-window boundary burst spikes using thread-safe per-route timestamp queues with `X-RateLimit-*` and `Retry-After` headers.
+### Audit log: tamper-evident, not tamper-proof
 
-3. **Unsupervised Isolation Forest ML Anomaly Detector (`ml/anomaly_detector`)**
-   - Implements Liu et al. (2008) Isolation Forest path-length anomaly scoring $s(x, n) = 2^{-E(h(x))/c(n)}$ over 6 behavioral features: request velocity, failed-auth ratio, log payload size, URL Shannon entropy, novel IP indicator, and off-hours admin access.
-   - Evaluated via `test_anomaly_detector.py` achieving **F1 >= 0.90** separating baseline traffic from credential-stuffing and path-fuzzing attacks.
+Each entry stores `SHA-256(sequence, timestamp, client, route, decision, score, reason, previousHash)`. The log is persisted as JSON Lines and **re-verified after restart**, so editing a stored decision breaks the chain at that sequence (tested). An attacker who can rewrite the *entire* file and recompute every hash would not be caught by the chain alone; production use would anchor the latest hash in write-once storage or a remote log.
 
-4. **Tamper-Evident SHA-256 Hash-Chained Audit Ledger (`TamperEvidentAuditLog`)**
-   - Every security decision is chained to the previous entry (`SHA256(sequence + timestamp + payload + previousHash)`), enabling instant cryptographic verification via `GET /api/audit/verify`.
+## ML evaluation (synthetic data)
 
----
+The Isolation Forest (Liu et al., 2008) is trained on generated "normal" traffic and scored on a **held-out** set from a different seed, including benign hard negatives (occasional large uploads and new IPs). Run it yourself: `python ml/anomaly_detector/evaluate.py`.
 
-## Project Structure
+| Scenario (300 samples each) | Flagged | Notes |
+|---|---:|---|
+| Normal traffic (false positives) | 3.7% | includes benign outliers |
+| Brute force | 100% | high velocity + failed-auth ratio |
+| Path fuzzing | 99.7% | high path entropy |
+| Stealth: off-hours admin access | 100% | only two features abnormal |
+| **Stealth: payload-only exfiltration** | **0.7%** | **a real weakness of the forest alone** |
 
-- `src/AegisGate.Core/` — Cryptographic signer, sliding-window rate limiter, RBAC policy engine, statistical scorer, and hash-chained audit log
-- `src/AegisGate.Gateway/` — ASP.NET Core (.NET 10) Zero-Trust middleware and telemetry/simulation APIs
-- `tests/AegisGate.Tests/` — xUnit test suite covering security invariants, replay protection, rate limiting, and hash-chain tamper detection
-- `ml/anomaly_detector/` — Python 3.12 Isolation Forest engine, HTTP scoring server, and F1 benchmark tests
-- `web/` — React 19 + TypeScript + Vite SOC Telemetry & Attack Simulation Dashboard
-- `.github/workflows/ci.yml` — Automated CI running .NET tests, Python ML benchmarks, and TypeScript/Vite build
+Why the last row matters: with a single abnormal feature the forest scores the request as normal. The rule-based scorer *does* flag oversized payloads, which is exactly why the gateway uses an **ensemble** rather than the forest alone. A test documents this weakness so it cannot be silently hidden.
 
----
+**Caveats:** the data is synthetic and hand-parameterized, so these numbers describe model behavior on these scenarios, not real-world accuracy. The raw-score-to-risk calibration (`RAW_SCORE_FLOOR/CEILING`) was fit on this same synthetic data and would need re-fitting on real traffic. The next step toward credibility is evaluating on a public labeled dataset such as CSIC 2010 or CIC-IDS.
 
-## Quick Start
+## Testing
 
-### 1. Run All Tests
-```bash
-# .NET 10 xUnit suite
-dotnet test
+| Suite | What it covers | Run |
+|---|---|---|
+| `tests/AegisGate.Tests` | Signer (replay, tampering, nonce-burning, binary bodies), rate limiter, audit chain, policy engine, ensemble fallback, behavior tracker | `dotnet test tests/AegisGate.Tests` |
+| `tests/AegisGate.Gateway.Tests` | The real middleware pipeline in-memory: auth, replay, tampered query/body, lockout, body limit, RBAC, rate limit, ML challenge, ML outage degradation, upstream forwarding and 502, operator API auth, audit persistence and offline tamper detection | `dotnet test tests/AegisGate.Gateway.Tests` |
+| `ml/anomaly_detector` | Forest determinism and invariants, calibration, input validation, held-out evaluation assertions | `python -m unittest -v test_anomaly_detector.py` |
+| `scripts/smoke_test.py` | Starts nothing itself: drives a **running** gateway + ML service end to end (CI does this on every push) | see CI |
 
-# Python 3.12 Isolation Forest & F1 benchmark tests
-cd ml/anomaly_detector && python -m unittest -v test_anomaly_detector.py
+CI runs all of the above plus the dashboard type-check/build on every push.
 
-# React + TypeScript build check
-cd web && npm install && npm run build
-```
+## Run it locally
 
-### 2. Run Locally
-```bash
-# Terminal 1: Gateway API (http://localhost:5080)
-dotnet run --project src/AegisGate.Gateway --urls http://localhost:5080
+```powershell
+# 1. Random per-session credentials (nothing secret is committed)
+. ./scripts/dev-env.ps1
 
-# Terminal 2: ML Scoring Service (http://localhost:8090)
+# 2. ML scoring service (optional; the gateway degrades gracefully without it)
 python ml/anomaly_detector/server.py
 
-# Terminal 3: SOC Dashboard (http://localhost:5173)
-cd web && npm run dev
+# 3. Gateway on http://localhost:5080
+dotnet run --project src/AegisGate.Gateway
+
+# 4. Send a signed request
+python scripts/demo_client.py --client svc-billing --path /api/protected/records
+
+# 5. Dashboard (same shell, so it inherits AEGIS_DASHBOARD_KEY)
+cd web; npm install; npm run dev
+```
+
+Set `AegisGate__UpstreamBaseUrl` to reverse-proxy verified requests to a real service; without it the built-in demo handlers respond.
+
+## Known limitations
+
+- **Single instance.** Nonce store, rate limiter and behavior tracker are in-memory. Horizontal scaling needs Redis (or similar) behind the existing interfaces (`INonceReplayStore`, `ISlidingWindowRateLimiter`).
+- **Source address is the TCP peer.** Behind a load balancer you must configure trusted forwarded headers, otherwise every client looks like one source.
+- **Static client credentials** loaded at startup; no rotation, no per-client key versioning.
+- **Policies are code-defined** (`ZeroTrustPolicyEngine.DefaultPolicies`), not hot-reloadable.
+- **ML data is synthetic** (see above) and the stdlib HTTP server for scoring is demo-grade.
+- **No TLS termination or mTLS** in the gateway itself; deploy behind a TLS-terminating proxy.
+
+## Repository layout
+
+```
+src/AegisGate.Core/      signer, rate limiter, policy engine, risk scorers, behavior tracker, audit log
+src/AegisGate.Gateway/   middleware, configuration, ML client, operator API
+tests/                   unit tests (Core) and integration tests (Gateway pipeline)
+ml/anomaly_detector/     Isolation Forest, scoring service, held-out evaluation
+web/                     React 19 + TypeScript + Vite dashboard
+scripts/                 dev credentials, signing demo client, end-to-end smoke test
 ```

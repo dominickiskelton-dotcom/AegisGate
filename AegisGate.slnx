@@ -4,6 +4,7 @@
     <Project Path="src/AegisGate.Gateway/AegisGate.Gateway.csproj" />
   </Folder>
   <Folder Name="/tests/">
+    <Project Path="tests/AegisGate.Gateway.Tests/AegisGate.Gateway.Tests.csproj" />
     <Project Path="tests/AegisGate.Tests/AegisGate.Tests.csproj" />
   </Folder>
 </Solution>
