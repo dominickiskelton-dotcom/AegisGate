@@ -202,6 +202,31 @@ public sealed class GatewayPolicyTests
     }
 
     [Fact]
+    public async Task MlRequest_CarriesContentLength_SoSimpleServersCanReadIt()
+    {
+        long? contentLength = null;
+        var ml = new StubHandler(request =>
+        {
+            contentLength = request.Content!.Headers.ContentLength;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = JsonContent.Create(new { rawScore = 0.4, riskScore = 0.05, riskLevel = "Low", model = "IsolationForest-64" })
+            });
+        });
+        using var factory = new GatewayFactory { MlHandler = ml };
+        factory.Overrides["AegisGate:MlServiceUrl"] = "http://ml.test";
+        using var client = factory.CreateClient();
+
+        var response = await client.SendAsync(GatewayFactory.Signed(
+            GatewayFactory.BillingId, GatewayFactory.BillingSecret, HttpMethod.Get, "/api/protected/records"));
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        // A chunked request (no Content-Length) is rejected by the real scoring service; this guards that regression.
+        Assert.NotNull(contentLength);
+        Assert.DoesNotContain("degraded", factory.Services.GetRequiredService<TamperEvidentAuditLog>().GetRecent(1).Single().Reason);
+    }
+
+    [Fact]
     public async Task MlServiceOutage_DegradesToRuleBasedScoring_InsteadOfFailing()
     {
         var ml = new StubHandler(_ => throw new HttpRequestException("ML service down"));

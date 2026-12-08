@@ -100,6 +100,20 @@ public sealed class RiskScoringTests
     }
 
     [Fact]
+    public async Task Ensemble_ReportsScorerFailures_SoDegradedModeIsObservable()
+    {
+        var failures = new List<string>();
+        var ensemble = new EnsembleRiskScorer(
+            [new FixedScorer(0.3, "Rules"), new ThrowingScorer()],
+            (scorer, ex) => failures.Add($"{scorer.GetType().Name}: {ex.Message}"));
+
+        await ensemble.ScoreAsync(Benign());
+
+        Assert.Single(failures);
+        Assert.Contains("down", failures[0]);
+    }
+
+    [Fact]
     public async Task Ensemble_Throws_WhenEveryScorerFails()
     {
         var ensemble = new EnsembleRiskScorer([new ThrowingScorer()]);

@@ -54,7 +54,11 @@ builder.Services.AddSingleton<IBehavioralRiskScorer>(sp =>
         scorers.Add(new RemoteIsolationForestScorer(sp.GetRequiredService<IHttpClientFactory>().CreateClient("ml")));
     }
 
-    return new EnsembleRiskScorer(scorers);
+    var logger = sp.GetRequiredService<ILoggerFactory>().CreateLogger("AegisGate.RiskScoring");
+    return new EnsembleRiskScorer(
+        scorers,
+        (scorer, ex) => logger.LogWarning(
+            "Risk scorer {Scorer} failed; continuing in degraded mode: {Error}", scorer.GetType().Name, ex.Message));
 });
 
 var app = builder.Build();

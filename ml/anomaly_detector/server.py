@@ -64,6 +64,11 @@ class AnomalyHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": "Not found"})
             return
 
+        if "Content-Length" not in self.headers:
+            # Chunked uploads are not supported by this minimal server; say so explicitly.
+            self._send_json(411, {"error": "Content-Length required"})
+            return
+
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:

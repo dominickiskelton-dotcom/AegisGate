@@ -1,4 +1,6 @@
 using System.Net.Http.Json;
+using System.Text;
+using System.Text.Json;
 using AegisGate.Core.ML;
 
 namespace AegisGate.Gateway.Services;
@@ -29,7 +31,10 @@ public sealed class RemoteIsolationForestScorer : IBehavioralRiskScorer
             offHoursAdmin
         };
 
-        using var response = await _http.PostAsJsonAsync("/score", payload, cancellationToken);
+        // Serialize to a string so the request has a Content-Length. JsonContent streams with chunked
+        // transfer-encoding, which the minimal scoring service (correctly) refuses.
+        using var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+        using var response = await _http.PostAsync("/score", content, cancellationToken);
         response.EnsureSuccessStatusCode();
 
         var body = await response.Content.ReadFromJsonAsync<MlScoreResponse>(cancellationToken)

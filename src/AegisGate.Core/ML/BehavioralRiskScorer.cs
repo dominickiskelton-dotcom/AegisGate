@@ -120,9 +120,14 @@ public sealed class StatisticalBehavioralRiskScorer : IBehavioralRiskScorer
 public sealed class EnsembleRiskScorer : IBehavioralRiskScorer
 {
     private readonly IReadOnlyList<IBehavioralRiskScorer> _scorers;
+    private readonly Action<IBehavioralRiskScorer, Exception>? _onScorerFailure;
 
-    public EnsembleRiskScorer(IEnumerable<IBehavioralRiskScorer> scorers)
+    /// <param name="onScorerFailure">Invoked when a scorer throws, so degraded mode is observable (log/metric) instead of silent.</param>
+    public EnsembleRiskScorer(
+        IEnumerable<IBehavioralRiskScorer> scorers,
+        Action<IBehavioralRiskScorer, Exception>? onScorerFailure = null)
     {
+        _onScorerFailure = onScorerFailure;
         _scorers = scorers.ToList();
         if (_scorers.Count == 0)
         {
@@ -145,9 +150,10 @@ public sealed class EnsembleRiskScorer : IBehavioralRiskScorer
             {
                 throw;
             }
-            catch (Exception)
+            catch (Exception ex)
             {
                 degraded = true;
+                _onScorerFailure?.Invoke(scorer, ex);
             }
         }
 
