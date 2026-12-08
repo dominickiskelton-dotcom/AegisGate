@@ -14,10 +14,14 @@ import random
 from dataclasses import dataclass
 
 from isolation_forest import (
+    GET_ROUTES,
+    POST_ROUTES,
     IsolationForestDetector,
     RequestFeatures,
     calibrate_risk,
     generate_baseline_training_data,
+    path_entropy,
+    sample_normal_features,
 )
 
 TRAIN_SEED = 42
@@ -37,34 +41,34 @@ class CategoryResult:
 
 
 def _normal(rng: random.Random) -> RequestFeatures:
-    # Includes benign "hard negatives": occasional large uploads and new IPs.
-    return RequestFeatures(
-        requests_last_minute=max(1.0, rng.gauss(12.0, 4.0)),
-        failed_auth_rate=max(0.0, min(0.10, abs(rng.gauss(0.01, 0.02)))),
-        payload_bytes=max(128.0, rng.gauss(1800.0, 700.0)) * (12.0 if rng.random() < 0.03 else 1.0),
-        path_entropy=max(1.8, min(3.5, rng.gauss(2.7, 0.3))),
-        is_new_ip=1.0 if rng.random() < 0.05 else 0.0,
-        off_hours_admin=0.0,
-    )
+    return sample_normal_features(rng)
+
+
+def _fuzzed_path(rng: random.Random) -> str:
+    alphabet = "abcdef0123456789ghijklmnopqrstuvwxyz"
+    suffix = "".join(rng.choice(alphabet) for _ in range(rng.randint(20, 40)))
+    return rng.choice(GET_ROUTES + POST_ROUTES) + "/" + suffix
 
 
 def _brute_force(rng: random.Random) -> RequestFeatures:
+    base = sample_normal_features(rng)
     return RequestFeatures(
         requests_last_minute=rng.uniform(40.0, 150.0),
         failed_auth_rate=rng.uniform(0.4, 0.9),
-        payload_bytes=max(128.0, rng.gauss(900.0, 300.0)),
-        path_entropy=max(1.8, rng.gauss(2.7, 0.3)),
+        payload_bytes=base.payload_bytes,
+        path_entropy=base.path_entropy,
         is_new_ip=1.0 if rng.random() < 0.7 else 0.0,
         off_hours_admin=0.0,
     )
 
 
 def _path_fuzzing(rng: random.Random) -> RequestFeatures:
+    base = sample_normal_features(rng)
     return RequestFeatures(
         requests_last_minute=rng.uniform(30.0, 100.0),
         failed_auth_rate=rng.uniform(0.0, 0.2),
-        payload_bytes=max(128.0, rng.gauss(600.0, 200.0)),
-        path_entropy=rng.uniform(3.8, 4.8),
+        payload_bytes=base.payload_bytes,
+        path_entropy=path_entropy(_fuzzed_path(rng)),
         is_new_ip=1.0 if rng.random() < 0.5 else 0.0,
         off_hours_admin=0.0,
     )
@@ -72,7 +76,7 @@ def _path_fuzzing(rng: random.Random) -> RequestFeatures:
 
 def _stealth_exfiltration(rng: random.Random) -> RequestFeatures:
     # Only the payload size is abnormal; everything else looks like a normal client.
-    base = _normal(rng)
+    base = sample_normal_features(rng)
     return RequestFeatures(
         requests_last_minute=base.requests_last_minute,
         failed_auth_rate=0.0,
@@ -85,16 +89,15 @@ def _stealth_exfiltration(rng: random.Random) -> RequestFeatures:
 
 def _stealth_offhours_admin(rng: random.Random) -> RequestFeatures:
     # Only off-hours privileged access + a new IP; traffic volume looks normal.
-    base = _normal(rng)
+    base = sample_normal_features(rng)
     return RequestFeatures(
         requests_last_minute=base.requests_last_minute,
         failed_auth_rate=0.0,
         payload_bytes=base.payload_bytes,
-        path_entropy=base.path_entropy,
+        path_entropy=path_entropy("/api/protected/admin/rotate-keys"),
         is_new_ip=1.0,
         off_hours_admin=1.0,
     )
-
 
 ATTACKS = {
     "brute_force": _brute_force,

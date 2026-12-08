@@ -59,16 +59,17 @@ The Isolation Forest (Liu et al., 2008) is trained on generated "normal" traffic
 
 | Scenario (300 samples each) | Flagged | Notes |
 |---|---:|---|
-| Normal traffic (false positives) | 3.7% | includes benign outliers |
+| Normal traffic (false positives) | 3.3% | includes benign large uploads and new IPs |
 | Brute force | 100% | high velocity + failed-auth ratio |
-| Path fuzzing | 99.7% | high path entropy |
+| Path fuzzing | 88.3% | random path suffixes; real routes already have high entropy, so separation is weaker than it first looked |
 | Stealth: off-hours admin access | 100% | only two features abnormal |
-| **Stealth: payload-only exfiltration** | **0.7%** | **a real weakness of the forest alone** |
+| **Stealth: payload-only exfiltration** | **8.3%** | **a real blind spot, not covered by the rule-based scorer either** |
 
-Why the last row matters: with a single abnormal feature the forest scores the request as normal. The rule-based scorer *does* flag oversized payloads, which is exactly why the gateway uses an **ensemble** rather than the forest alone. A test documents this weakness so it cannot be silently hidden.
+**About that last row.** With a single abnormal feature the forest scores the request as normal. The rule-based scorer adds only +0.15 for an oversized payload, which is well under the challenge/block thresholds, and the ensemble averages the two scorers, so **payload-only exfiltration is not stopped by risk scoring.** It is bounded only by the body-size cap (`MaxBodyBytes`, 1 MiB default) and the per-route rate limit. A per-route payload policy would be the right fix; it is not built yet. The ensemble's job is **graceful degradation** (it keeps working when the ML service is down) and agreement-based scoring (a single scorer cannot block a request alone, which limits false positives), not coverage of this gap. A test documents the weakness so it cannot be silently hidden.
 
-**Caveats:** the data is synthetic and hand-parameterized, so these numbers describe model behavior on these scenarios, not real-world accuracy. The raw-score-to-risk calibration (`RAW_SCORE_FLOOR/CEILING`) was fit on this same synthetic data and would need re-fitting on real traffic. The next step toward credibility is evaluating on a public labeled dataset such as CSIC 2010 or CIC-IDS.
+**A lesson from building this (training/serving skew).** The first version trained the forest on hand-picked feature ranges. When run end to end, it scored ordinary signed `GET` requests as anomalies (zero-byte bodies and real route entropy fell outside the training ranges) and the gateway answered `403`. The end-to-end CI job caught it. The baseline is now generated from the same route templates and entropy function the gateway uses, and a regression test asserts that realistic gateway requests are never flagged.
 
+**Caveats:** the data is synthetic and hand-parameterized, so these numbers describe model behavior on these scenarios, not real-world accuracy. The raw-score-to-risk calibration (`RAW_SCORE_FLOOR/CEILING`) was fit on the same synthetic data and would need re-fitting on real traffic. The next step toward credibility is evaluating on a public labeled dataset such as CSIC 2010 or CIC-IDS.
 ## Testing
 
 | Suite | What it covers | Run |

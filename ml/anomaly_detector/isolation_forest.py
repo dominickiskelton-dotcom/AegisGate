@@ -138,8 +138,8 @@ class IsolationForestDetector:
         return round(max(0.0, min(1.0, raw_score)), 4)
 
 
-RAW_SCORE_FLOOR = 0.45  # measured: median raw score of normal traffic is ~0.44
-RAW_SCORE_CEILING = 0.75  # measured: median raw score of brute-force / fuzzing is ~0.72
+RAW_SCORE_FLOOR = 0.50  # measured: median raw score of normal traffic is ~0.48
+RAW_SCORE_CEILING = 0.75  # measured: median raw score of brute-force / fuzzing is ~0.70-0.73
 
 
 def calibrate_risk(raw_score: float) -> float:
@@ -154,20 +154,57 @@ def calibrate_risk(raw_score: float) -> float:
     scaled = (raw_score - RAW_SCORE_FLOOR) / (RAW_SCORE_CEILING - RAW_SCORE_FLOOR)
     return round(max(0.0, min(1.0, scaled)), 4)
 
+# --- Baseline traffic model -------------------------------------------------------------------
+# The baseline is built from the SAME feature definitions the gateway computes at serving time
+# (real route templates, the same Shannon-entropy function, zero-byte GET bodies). An earlier
+# version used hand-picked ranges that did not match the gateway, so ordinary requests looked like
+# outliers (training/serving skew). tests assert that realistic gateway requests score as Low.
+
+GET_ROUTES = [
+    "/api/protected/records",
+    "/api/protected/records/REC-101",
+    "/api/protected/records/REC-102",
+    "/api/protected/admin/status",
+]
+POST_ROUTES = ["/api/protected/records", "/api/protected/admin/rotate-keys"]
+
+
+def path_entropy(path: str) -> float:
+    """Shannon entropy (bits/char) of the request path. Mirrors StatisticalBehavioralRiskScorer.ComputeShannonEntropy."""
+    if not path:
+        return 0.0
+    counts: dict[str, int] = {}
+    for ch in path:
+        counts[ch] = counts.get(ch, 0) + 1
+    length = len(path)
+    return -sum((n / length) * math.log2(n / length) for n in counts.values())
+
+
+def sample_normal_features(rng: random.Random) -> RequestFeatures:
+    """One benign request as the gateway would describe it (includes benign hard negatives)."""
+    is_post = rng.random() < 0.25
+    path = rng.choice(POST_ROUTES if is_post else GET_ROUTES)
+
+    payload = 0.0
+    if is_post:
+        payload = max(64.0, rng.gauss(700.0, 300.0))
+        if rng.random() < 0.03:  # occasional legitimately large upload
+            payload *= 12.0
+
+    # Fresh rate-limit windows make very low counts common; steady clients sit around 12 req/min.
+    requests_last_minute = rng.uniform(1.0, 6.0) if rng.random() < 0.3 else max(1.0, rng.gauss(12.0, 4.0))
+
+    return RequestFeatures(
+        requests_last_minute=requests_last_minute,
+        failed_auth_rate=min(0.10, abs(rng.gauss(0.01, 0.02))),
+        payload_bytes=payload,
+        path_entropy=path_entropy(path),
+        is_new_ip=1.0 if rng.random() < 0.05 else 0.0,
+        off_hours_admin=0.0,
+    )
+
 
 def generate_baseline_training_data(count: int = 400, seed: int = 42) -> list[list[float]]:
-    """Generates synthetic normal baseline API traffic for model initialization."""
+    """Synthetic benign baseline used to fit the forest (deterministic for a given seed)."""
     rng = random.Random(seed)
-    rows: list[list[float]] = []
-    for _ in range(count):
-        rows.append(
-            RequestFeatures(
-                requests_last_minute=max(1.0, rng.gauss(12.0, 4.0)),
-                failed_auth_rate=max(0.0, min(0.08, abs(rng.gauss(0.01, 0.02)))),
-                payload_bytes=max(128.0, rng.gauss(1800.0, 700.0)),
-                path_entropy=max(1.8, min(3.4, rng.gauss(2.7, 0.3))),
-                is_new_ip=1.0 if rng.random() < 0.05 else 0.0,
-                off_hours_admin=0.0,
-            ).to_vector()
-        )
-    return rows
+    return [sample_normal_features(rng).to_vector() for _ in range(count)]
