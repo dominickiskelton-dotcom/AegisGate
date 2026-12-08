@@ -1,0 +1,6 @@
+@AegisGate.Gateway_HostAddress = http://localhost:5044
+
+GET {{AegisGate.Gateway_HostAddress}}/weatherforecast/
+Accept: application/json
+
+###
