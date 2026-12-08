@@ -37,21 +37,22 @@ def get_json(path: str, headers: dict[str, str] | None = None) -> tuple[int, obj
         return error.code, None
 
 
-def wait_for_health(timeout_s: int = 60) -> None:
+def wait_for_health(url: str = BASE + "/health", timeout_s: int = 60) -> None:
     deadline = time.time() + timeout_s
     while time.time() < deadline:
         try:
-            status, _ = get_json("/health")
-            if status == 200:
-                return
+            with urllib.request.urlopen(url, timeout=3) as response:
+                if response.status == 200:
+                    return
         except OSError:
             pass
         time.sleep(1)
-    raise SystemExit("Gateway did not become healthy in time.")
+    raise SystemExit(f"{url} did not become healthy in time.")
 
 
 def main() -> None:
     wait_for_health()
+    wait_for_health(os.environ.get("AEGIS_ML_URL", "http://127.0.0.1:8090") + "/health")
     billing = os.environ["AEGIS_SECRET_SVC_BILLING"]
     readonly = os.environ["AEGIS_SECRET_SVC_READONLY"]
     admin_key = {"X-Aegis-Admin-Key": os.environ["AEGIS_DASHBOARD_KEY"]}

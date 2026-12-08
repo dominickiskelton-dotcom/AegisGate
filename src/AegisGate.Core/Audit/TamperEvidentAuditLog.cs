@@ -41,7 +41,7 @@ public sealed class TamperEvidentAuditLog
 
     public TamperEvidentAuditLog(string? persistencePath = null)
     {
-        _persistencePath = persistencePath;
+        _persistencePath = string.IsNullOrWhiteSpace(persistencePath) ? null : persistencePath;
         if (_persistencePath is null)
         {
             return;

@@ -83,6 +83,8 @@ jobs:
 
           export ASPNETCORE_ENVIRONMENT=Development
           export AegisGate__DashboardApiKey=$DASH
+          export AegisGate__MlServiceUrl=http://127.0.0.1:8090
+          export AegisGate__EnableSimulation=false
           export AegisGate__AuditLogPath="$RUNNER_TEMP/audit.jsonl"
           export AegisGate__Clients__0__ClientId=svc-billing
           export AegisGate__Clients__0__Secret=$BILLING

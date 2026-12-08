@@ -40,6 +40,10 @@ public sealed class GatewayFactory : WebApplicationFactory<Program>
         {
             var settings = new Dictionary<string, string?>
             {
+                // Hermetic by default: no real ML service, no shared on-disk audit file between tests.
+                ["AegisGate:MlServiceUrl"] = "",
+                ["AegisGate:UpstreamBaseUrl"] = "",
+                ["AegisGate:AuditLogPath"] = "",
                 ["AegisGate:DashboardApiKey"] = DashboardKey,
                 ["AegisGate:EnableSimulation"] = "true",
                 ["AegisGate:Clients:0:ClientId"] = BillingId,
