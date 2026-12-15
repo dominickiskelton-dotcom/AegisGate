@@ -16,6 +16,28 @@ public sealed class ZeroTrustPolicyAndRiskTests
     }
 
     [Fact]
+    public void Evaluate_BlocksStealthOversizedPayload_EvenWhenAnomalyScoreIsLow()
+    {
+        var engine = new ZeroTrustPolicyEngine();
+        var result = engine.Evaluate("/api/protected/records", ["api:access", "records:read"], 0.05, payloadBytes: 120_000);
+
+        Assert.Equal(PolicyAction.Block, result.Action);
+        Assert.Contains("Payload size", result.Reason, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void Evaluate_EnforcesStricterPayloadLimitOnAdminRoute_WhileAllowingRecordsWithinCap()
+    {
+        var engine = new ZeroTrustPolicyEngine();
+
+        var recordsResult = engine.Evaluate("/api/protected/records", ["api:access", "records:read"], 0.05, payloadBytes: 32_768);
+        var adminResult = engine.Evaluate("/api/protected/admin/rotate", ["api:access", "admin:write", "security:audit"], 0.05, payloadBytes: 32_768);
+
+        Assert.Equal(PolicyAction.Allow, recordsResult.Action);
+        Assert.Equal(PolicyAction.Block, adminResult.Action);
+    }
+
+    [Fact]
     public async Task StatisticalScorer_FlagsCredentialStuffingAndHighEntropyPaths()
     {
         var scorer = new StatisticalBehavioralRiskScorer();

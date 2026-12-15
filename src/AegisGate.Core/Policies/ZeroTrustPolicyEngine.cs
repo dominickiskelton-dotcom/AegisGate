@@ -12,14 +12,15 @@ public sealed record RoutePolicy(
     IReadOnlyCollection<string> RequiredScopes,
     int MaxRequestsPerMinute,
     double BlockAnomalyThreshold,
-    double ChallengeAnomalyThreshold);
+    double ChallengeAnomalyThreshold,
+    int? MaxPayloadBytes = null);
 
 public sealed record PolicyEvaluationResult(
     PolicyAction Action,
     string Reason);
 
 /// <summary>
-/// Zero-trust policy engine combining RBAC scope enforcement with ML anomaly thresholds.
+/// Zero-trust policy engine combining RBAC scope enforcement, per-route payload caps, and ML anomaly thresholds.
 /// </summary>
 public sealed class ZeroTrustPolicyEngine
 {
@@ -43,7 +44,8 @@ public sealed class ZeroTrustPolicyEngine
     public PolicyEvaluationResult Evaluate(
         string path,
         IReadOnlyCollection<string> clientScopes,
-        double anomalyScore)
+        double anomalyScore,
+        long payloadBytes = 0)
     {
         var policy = MatchPolicy(path);
 
@@ -59,6 +61,13 @@ public sealed class ZeroTrustPolicyEngine
                     PolicyAction.Block,
                     $"Missing required RBAC scope(s): {string.Join(", ", missing)}");
             }
+        }
+
+        if (policy.MaxPayloadBytes is int maxPayloadBytes && payloadBytes > maxPayloadBytes)
+        {
+            return new PolicyEvaluationResult(
+                PolicyAction.Block,
+                $"Payload size {payloadBytes} bytes exceeded route policy limit {maxPayloadBytes} bytes.");
         }
 
         if (anomalyScore >= policy.BlockAnomalyThreshold)
@@ -80,8 +89,8 @@ public sealed class ZeroTrustPolicyEngine
 
     public static IReadOnlyList<RoutePolicy> DefaultPolicies() =>
     [
-        new RoutePolicy("/api/protected/admin", ["admin:write", "security:audit"], 30, 0.70, 0.45),
-        new RoutePolicy("/api/protected/records", ["records:read"], 60, 0.80, 0.55),
-        new RoutePolicy("/api/protected", ["api:access"], 90, 0.85, 0.60)
+        new RoutePolicy("/api/protected/admin", ["admin:write", "security:audit"], 30, 0.70, 0.45, MaxPayloadBytes: 16_384),
+        new RoutePolicy("/api/protected/records", ["records:read"], 60, 0.80, 0.55, MaxPayloadBytes: 65_536),
+        new RoutePolicy("/api/protected", ["api:access"], 90, 0.85, 0.60, MaxPayloadBytes: 262_144)
     ];
 }

@@ -240,6 +240,48 @@ public sealed class GatewayPolicyTests
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Contains("degraded", factory.Services.GetRequiredService<TamperEvidentAuditLog>().GetRecent(1).Single().Reason);
     }
+
+    [Fact]
+    public async Task AuthenticatedOversizedRoutePayload_IsRejectedWith413_BeforeMlOrUpstream()
+    {
+        var ml = new StubHandler(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)));
+        var upstream = new StubHandler(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)));
+        using var factory = new GatewayFactory { MlHandler = ml, UpstreamHandler = upstream };
+        factory.Overrides["AegisGate:MlServiceUrl"] = "http://ml.test";
+        factory.Overrides["AegisGate:UpstreamBaseUrl"] = "http://upstream.test";
+        using var client = factory.CreateClient();
+
+        // /api/protected/records enforces a 64 KiB (65,536 byte) route payload cap; 70,000 bytes must be blocked.
+        var response = await client.SendAsync(GatewayFactory.Signed(
+            GatewayFactory.BillingId, GatewayFactory.BillingSecret, HttpMethod.Post, "/api/protected/records", new string('a', 70_000)));
+
+        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, response.StatusCode);
+        Assert.Equal(0, ml.CallCount);
+        Assert.Equal(0, upstream.CallCount);
+        var audit = factory.Services.GetRequiredService<TamperEvidentAuditLog>().GetRecent(1).Single();
+        Assert.Equal("Block", audit.Decision);
+        Assert.Contains("route policy limit", audit.Reason, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task AuthenticatedPayloadWithinRouteLimit_IsAllowed()
+    {
+        var upstream = new StubHandler(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)));
+        using var factory = new GatewayFactory { UpstreamHandler = upstream };
+        factory.Overrides["AegisGate:UpstreamBaseUrl"] = "http://upstream.test";
+        using var client = factory.CreateClient();
+
+        // 24 KiB is allowed on /api/protected/records (64 KiB cap) but blocked on /api/protected/admin (16 KiB cap).
+        var payload = new string('b', 24_000);
+        var recordsResponse = await client.SendAsync(GatewayFactory.Signed(
+            GatewayFactory.BillingId, GatewayFactory.BillingSecret, HttpMethod.Post, "/api/protected/records", payload));
+        var adminResponse = await client.SendAsync(GatewayFactory.Signed(
+            GatewayFactory.AdminId, GatewayFactory.AdminSecret, HttpMethod.Post, "/api/protected/admin/config", payload));
+
+        Assert.Equal(HttpStatusCode.OK, recordsResponse.StatusCode);
+        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, adminResponse.StatusCode);
+        Assert.Equal(1, upstream.CallCount);
+    }
 }
 
 public sealed class GatewayUpstreamTests
