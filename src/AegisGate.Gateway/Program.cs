@@ -161,7 +161,11 @@ operatorApi.MapPost("/simulate", async (
         request.HourOfDayUtc);
 
     var risk = await riskScorer.ScoreAsync(features);
-    var decision = policyEngine.Evaluate(request.Path, request.Scopes ?? ["api:access"], risk.AnomalyScore);
+    var decision = policyEngine.Evaluate(
+        request.Path,
+        request.Scopes ?? ["api:access"],
+        risk.AnomalyScore,
+        (long)Math.Round(Math.Max(0, request.PayloadBytes)));
     var entry = log.Append(
         request.ClientId,
         request.Method,

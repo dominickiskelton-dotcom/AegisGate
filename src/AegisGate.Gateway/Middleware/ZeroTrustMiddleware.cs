@@ -105,7 +105,7 @@ public sealed class ZeroTrustMiddleware
 
         _tracker.RecordAuthResult(sourceIp, success: true);
 
-        // 4. Sliding-window rate limit per client + route.
+        // 4. Sliding-window rate limit and per-route payload cap.
         var policy = _policyEngine.MatchPolicy(path);
         var rate = _rateLimiter.Evaluate($"{client.ClientId}:{policy.RoutePrefix}", policy.MaxRequestsPerMinute, TimeSpan.FromMinutes(1));
         context.Response.Headers["X-RateLimit-Limit"] = rate.Limit.ToString();
@@ -115,6 +115,19 @@ public sealed class ZeroTrustMiddleware
             context.Response.Headers["Retry-After"] = rate.RetryAfterSeconds.ToString();
             _audit.Append(client.ClientId, method, path, "Block", 0.78, "Sliding-window rate limit exceeded");
             await WriteJsonAsync(context, StatusCodes.Status429TooManyRequests, new { error = "Rate limit exceeded.", retryAfterSeconds = rate.RetryAfterSeconds });
+            return;
+        }
+
+        if (policy.MaxPayloadBytes is int maxRoutePayloadBytes && body.Length > maxRoutePayloadBytes)
+        {
+            _audit.Append(client.ClientId, method, path, "Block", 0.75, $"Payload size {body.Length} bytes exceeded route policy limit {maxRoutePayloadBytes} bytes");
+            await WriteJsonAsync(context, StatusCodes.Status413PayloadTooLarge, new
+            {
+                error = "Request payload exceeded route policy limit.",
+                routePrefix = policy.RoutePrefix,
+                payloadBytes = body.Length,
+                maxPayloadBytes = maxRoutePayloadBytes
+            });
             return;
         }
 
@@ -132,8 +145,8 @@ public sealed class ZeroTrustMiddleware
 
         var risk = await _riskScorer.ScoreAsync(features, context.RequestAborted);
 
-        // 6. RBAC + risk-threshold policy.
-        var decision = _policyEngine.Evaluate(path, client.Scopes, risk.AnomalyScore);
+        // 6. RBAC + policy + risk-threshold decision.
+        var decision = _policyEngine.Evaluate(path, client.Scopes, risk.AnomalyScore, body.Length);
         _audit.Append(client.ClientId, method, path, decision.Action.ToString(), risk.AnomalyScore, $"{decision.Reason} [model: {risk.ModelSource}]");
 
         if (decision.Action == PolicyAction.Block)
